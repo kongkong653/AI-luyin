@@ -1,0 +1,26 @@
+# Node / dependency
+node_modules/
+
+# Build outputs
+dist/
+dist-electron/
+release/
+
+# Env files (never commit)
+.env
+.env.*
+
+# Logs / caches
+*.log
+*.tmp
+.cache/
+coverage/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Build artifacts / local scripts
+init.ps1
+

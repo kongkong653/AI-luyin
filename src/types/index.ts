@@ -1,0 +1,16 @@
+export enum AppStatus {
+  IDLE = 'IDLE',
+  RECORDING = 'RECORDING',
+  PAUSED = 'PAUSED',
+  PROCESSING = 'PROCESSING',
+  SUCCESS = 'SUCCESS',
+  ERROR = 'ERROR',
+}
+
+export enum ViewPage {
+  HOME = 'HOME',
+  SUMMARY = 'SUMMARY',
+  TRANSCRIPT = 'TRANSCRIPT',
+  SETTINGS = 'SETTINGS',
+}
+
