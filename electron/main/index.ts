@@ -13,6 +13,9 @@ import {
   type WebContents,
 } from 'electron'
 import log from 'electron-log'
+import ffmpeg from 'fluent-ffmpeg'
+import ffmpegPath from 'ffmpeg-static'
+import ffprobe from 'ffprobe-static'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -36,6 +39,15 @@ import { getConfig, saveConfig } from '../configService'
 log.initialize()
 log.transports.file.level = 'info'
 log.info('====== AI Audio Note 启动 ======')
+
+// Configure ffmpeg/ffprobe paths for both dev and packaged (asar.unpacked) modes.
+const fixBinaryPath = (p: string) => p.replace('app.asar', 'app.asar.unpacked')
+if (typeof ffmpegPath === 'string' && ffmpegPath.trim()) {
+  ffmpeg.setFfmpegPath(fixBinaryPath(ffmpegPath))
+  if (ffprobe && typeof ffprobe.path === 'string' && ffprobe.path.trim()) {
+    ffmpeg.setFfprobePath(fixBinaryPath(ffprobe.path))
+  }
+}
 
 process.on('uncaughtException', (error: any) => {
   log.error('全局未捕获异常 (uncaughtException):', error)
@@ -64,7 +76,9 @@ type ProcessAudioParams = {
 
 async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
   await fs.promises.copyFile(srcPath, destPath)
-  await fs.promises.unlink(srcPath).catch(() => {})
+  await fs.promises.unlink(srcPath).catch(e => {
+    log.error('[moveFileSafely] unlink source failed', { srcPath, error: e })
+  })
 }
 
 const SUMMARY_STREAM_DATA_CHANNEL = 'summary-stream-data'
@@ -75,28 +89,40 @@ async function transcribeWithAutoSlicing(audioPath: string): Promise<string> {
   const CHUNK_SECONDS = 10 * 60
 
   const stat = await fs.promises.stat(audioPath)
-  let durationSeconds = 0
-  try {
-    durationSeconds = await getMediaDurationSeconds(audioPath)
-  } catch {
-    durationSeconds = 0
+  const durationSeconds = await getMediaDurationSeconds(audioPath).catch(e => {
+    log.error('[transcribeWithAutoSlicing] duration probe failed', { audioPath, error: e })
+    throw new Error(`无法获取原始文件时长，已中止处理: ${String(e)}`)
+  })
+  log.info('原始文件总时长:', durationSeconds)
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    log.error('[transcribeWithAutoSlicing] invalid duration detected', { audioPath, durationSeconds })
+    throw new Error(`音频时长探测异常（${String(durationSeconds)}），已中止切片与转录`)
   }
 
-  const shouldSlice = stat.size > MAX_BYTES || (durationSeconds > 0 && durationSeconds > CHUNK_SECONDS * 1.2)
+  const shouldSlice = stat.size > MAX_BYTES || durationSeconds > CHUNK_SECONDS * 1.2
   if (!shouldSlice) {
     return await transcribeAudio(audioPath)
   }
 
   const { tempDir, chunks } = await sliceAudioToMp3Chunks(audioPath, { chunkSeconds: CHUNK_SECONDS })
+  const expectedChunks =
+    durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / CHUNK_SECONDS)) : chunks.length
+  log.info('预期切片数:', expectedChunks, '实际生成数:', chunks.length)
   try {
     const texts: string[] = []
-    for (const chunkPath of chunks) {
+    for (const [idx, chunkPath] of chunks.entries()) {
+      const n = idx + 1
+      log.info(`开始处理第 ${n} 个切片...`, chunkPath)
       const t = await transcribeAudio(chunkPath)
       if (t?.trim()) texts.push(t.trim())
+      const currentChars = texts.join('\n').length
+      log.info(`第 ${n} 个切片处理完毕，当前总字数: ${currentChars}`)
     }
     return texts.join('\n')
   } finally {
-    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(e => {
+      log.error('[transcribeWithAutoSlicing] cleanup tempDir failed', { tempDir, error: e })
+    })
   }
 }
 
@@ -204,6 +230,12 @@ async function processAudioAndSave(params: ProcessAudioParams) {
   }
 
   return { success: true, summaryPath, transcriptPath, savedAudioPath: renamedAudioPath }
+}
+
+function ensureApiKeyConfigured(): string | null {
+  const apiKey = getConfig().apiKey?.trim()
+  if (!apiKey) return 'API Key 未配置，请先在设置中填写！'
+  return null
 }
 
 const require = createRequire(import.meta.url)
@@ -369,6 +401,11 @@ ipcMain.handle(
     focusKeywords: string = '',
     languagePref: string = '纯中文',
   ) => {
+  const keyError = ensureApiKeyConfigured()
+  if (keyError) {
+    log.error('[ipc] process-audio blocked:', keyError)
+    return { success: false, summaryPath: '', transcriptPath: '', error: keyError }
+  }
   try {
     return await processAudioAndSave({
       audioPath,
@@ -397,6 +434,11 @@ ipcMain.handle(
     languagePref: string = '纯中文',
     keepExtractedAudio: boolean = false,
   ) => {
+    const keyError = ensureApiKeyConfigured()
+    if (keyError) {
+      log.error('[ipc] process-local-file blocked:', keyError)
+      return { success: false, summaryPath: '', transcriptPath: '', error: keyError }
+    }
     let extractedAudioPath = ''
     try {
       extractedAudioPath = await extractAudioToMp3(filePath)
@@ -767,8 +809,8 @@ app.whenReady().then(() => {
           callback(true)
           return
         }
-      } catch {
-        // fallthrough
+      } catch (e) {
+        log.error('[permissionRequestHandler] failed', e)
       }
       callback(false)
     },
@@ -866,14 +908,14 @@ app.whenReady().then(() => {
 app.on('will-quit', () => {
   try {
     globalShortcut.unregisterAll()
-  } catch {
-    // ignore
+  } catch (e) {
+    log.error('[will-quit] unregisterAll failed', e)
   }
   try {
     tray?.destroy()
     tray = null
-  } catch {
-    // ignore
+  } catch (e) {
+    log.error('[will-quit] tray destroy failed', e)
   }
 })
 
@@ -896,8 +938,8 @@ app.on('activate', () => {
               return
             }
           }
-        } catch {
-          // fallthrough
+        } catch (e) {
+          log.error('[activate.permissionRequestHandler] failed', e)
         }
         callback(false)
       },

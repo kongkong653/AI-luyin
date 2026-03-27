@@ -1,23 +1,33 @@
 import ffmpeg from 'fluent-ffmpeg'
-import ffmpegInstaller from '@ffmpeg-installer/ffmpeg'
 import ffmpegStatic from 'ffmpeg-static'
+import ffprobeStatic from 'ffprobe-static'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import { app } from 'electron'
+import log from 'electron-log'
 
-function resolveFfmpegBinaryPath() {
-  const fromInstaller = (ffmpegInstaller as any)?.path as string | undefined
-  if (typeof fromInstaller === 'string' && fromInstaller.trim()) return fromInstaller
-  const fromStatic = ffmpegStatic || ''
-  if (typeof fromStatic === 'string' && fromStatic.trim()) return fromStatic
-  return ''
+const isDev = !app.isPackaged
+
+function getCorrectPath(p: string | null | undefined) {
+  if (!p) return ''
+  // Only rewrite path in packaged app.
+  if (!isDev && p.includes('app.asar')) {
+    return p.replace('app.asar', 'app.asar.unpacked')
+  }
+  return p
 }
 
-const ffmpegBinaryPath = resolveFfmpegBinaryPath()
+const ffmpegBinaryPath = getCorrectPath((ffmpegStatic as string) || '')
+const ffprobeBinaryPath = getCorrectPath(((ffprobeStatic as any)?.path as string) || '')
 
 if (ffmpegBinaryPath) {
   ffmpeg.setFfmpegPath(ffmpegBinaryPath)
+  log.info('[FFmpeg Config] Path:', ffmpegBinaryPath)
+}
+if (ffprobeBinaryPath) {
+  ffmpeg.setFfprobePath(ffprobeBinaryPath)
+  log.info('[FFprobe Config] Path:', ffprobeBinaryPath)
 }
 
 export async function extractAudioToMp3(inputPath: string): Promise<string> {
@@ -43,13 +53,19 @@ export async function extractAudioToMp3(inputPath: string): Promise<string> {
 
 export async function getMediaDurationSeconds(inputPath: string): Promise<number> {
   return await new Promise((resolve, reject) => {
-    if (!ffmpegBinaryPath) {
-      reject(new Error('ffmpeg binary not found'))
+    if (!ffmpegBinaryPath || !ffprobeBinaryPath) {
+      reject(new Error('ffmpeg/ffprobe binary not found'))
       return
     }
+    log.info('Using ffprobe path:', (ffmpeg as any)?._ffprobePath || ffprobeBinaryPath)
     ffmpeg.ffprobe(inputPath, (err, metadata) => {
       if (err) {
-        reject(err)
+        log.error('[getMediaDurationSeconds] ffprobe failed', {
+          inputPath,
+          ffprobePath: (ffmpeg as any)?._ffprobePath || ffprobeBinaryPath,
+          error: String(err),
+        })
+        reject(new Error(`ffprobe failed for ${inputPath}: ${String(err)}`))
         return
       }
       const duration =
@@ -57,7 +73,7 @@ export async function getMediaDurationSeconds(inputPath: string): Promise<number
         (metadata as any)?.streams?.find((s: any) => typeof s?.duration === 'number')?.duration
       const asNumber = Number(duration)
       if (!Number.isFinite(asNumber) || asNumber <= 0) {
-        resolve(0)
+        reject(new Error(`ffprobe returned invalid duration for ${inputPath}: ${String(duration)}`))
         return
       }
       resolve(asNumber)
@@ -104,7 +120,10 @@ export async function sliceAudioToMp3Chunks(
       .save(outPattern)
   })
 
-  const entries = await fs.promises.readdir(tempDir).catch(() => [])
+  const entries = await fs.promises.readdir(tempDir).catch(e => {
+    log.error('[sliceAudioToMp3Chunks] read tempDir failed', { tempDir, error: e })
+    return []
+  })
   const chunks = entries
     .filter(n => n.toLowerCase().endsWith('.mp3'))
     .sort((a, b) => a.localeCompare(b))
