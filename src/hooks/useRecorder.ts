@@ -5,6 +5,8 @@ type SaveResult = { success: boolean; filePath: string }
 
 export type GeneratedFiles = { summaryPath: string; transcriptPath: string }
 
+export type ProcessFinishPayload = { ok: boolean; error?: string }
+
 export default function useRecorder(
   status: AppStatus,
   setStatus: (s: AppStatus) => void,
@@ -14,9 +16,12 @@ export default function useRecorder(
   focusKeywords: string = '',
   languagePref: string = '纯中文',
   onGeneratedFiles?: (files: GeneratedFiles) => void,
+  onProcessFinished?: (p: ProcessFinishPayload) => void,
 ) {
   const onGeneratedFilesRef = useRef(onGeneratedFiles)
   onGeneratedFilesRef.current = onGeneratedFiles
+  const onProcessFinishedRef = useRef(onProcessFinished)
+  onProcessFinishedRef.current = onProcessFinished
   const recorderRef = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const chunksRef = useRef<Blob[]>([])
@@ -161,6 +166,7 @@ export default function useRecorder(
 
         const recorder = recorderRef.current
         if (!recorder) {
+          onProcessFinishedRef.current?.({ ok: false, error: '录音器未就绪，请稍后重试。' })
           setStatus(AppStatus.ERROR)
           stoppingRef.current = false
           return
@@ -179,6 +185,7 @@ export default function useRecorder(
         if (!chunks || chunks.length === 0) {
           // eslint-disable-next-line no-console
           console.error('[audio] empty chunks, likely stopped too early')
+          onProcessFinishedRef.current?.({ ok: false, error: '录音过短或未采集到数据，请重试。' })
           setStatus(AppStatus.ERROR)
           return
         }
@@ -188,6 +195,7 @@ export default function useRecorder(
 
         const api = window.electronAPI
         if (!api) {
+          onProcessFinishedRef.current?.({ ok: false, error: 'Electron API 不可用。' })
           setStatus(AppStatus.ERROR)
           return
         }
@@ -233,24 +241,33 @@ export default function useRecorder(
                 summaryPath,
                 transcriptPath,
               })
+              onProcessFinishedRef.current?.({ ok: true })
               setStatus(AppStatus.SUCCESS)
             } else {
               // eslint-disable-next-line no-console
               console.error('[ai] process failed')
+              const msg =
+                typeof aiResult?.error === 'string' && aiResult.error.trim()
+                  ? aiResult.error
+                  : 'AI 处理失败'
+              onProcessFinishedRef.current?.({ ok: false, error: msg })
               setStatus(AppStatus.ERROR)
             }
           } catch (err) {
             // eslint-disable-next-line no-console
             console.error('[ai] processAudio failed', err)
+            onProcessFinishedRef.current?.({ ok: false, error: String(err) })
             setStatus(AppStatus.ERROR)
           }
         } else {
+          onProcessFinishedRef.current?.({ ok: false, error: '保存录音文件失败。' })
           setStatus(AppStatus.ERROR)
         }
       } catch (e) {
         // eslint-disable-next-line no-console
         console.error('[recorder] stop/save failed', e)
         stoppingRef.current = false
+        onProcessFinishedRef.current?.({ ok: false, error: String(e) })
         setStatus(AppStatus.ERROR)
       }
     }

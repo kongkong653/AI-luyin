@@ -13,9 +13,6 @@ import {
   type WebContents,
 } from 'electron'
 import log from 'electron-log'
-import ffmpeg from 'fluent-ffmpeg'
-import ffmpegPath from 'ffmpeg-static'
-import ffprobe from 'ffprobe-static'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
@@ -30,8 +27,16 @@ import {
   generateMindMap,
 } from '../aiService'
 import { exportTasks } from '../exportService'
-import { extractAudioToMp3, getMediaDurationSeconds, sliceAudioToMp3Chunks } from '../mediaUtils'
+import {
+  extractAudioToMp3,
+  getConfiguredFfprobePath,
+  getMediaDurationSeconds,
+  sliceAudioToMp3Chunks,
+} from '../mediaUtils'
 import { getConfig, saveConfig } from '../configService'
+
+/** 同一时间仅允许一条 AI 处理管线，避免并发抢占与切片目录冲突 */
+let isGlobalProcessing = false
 
 // ---------------------------
 // Global logging (main process)
@@ -39,15 +44,6 @@ import { getConfig, saveConfig } from '../configService'
 log.initialize()
 log.transports.file.level = 'info'
 log.info('====== AI Audio Note 启动 ======')
-
-// Configure ffmpeg/ffprobe paths for both dev and packaged (asar.unpacked) modes.
-const fixBinaryPath = (p: string) => p.replace('app.asar', 'app.asar.unpacked')
-if (typeof ffmpegPath === 'string' && ffmpegPath.trim()) {
-  ffmpeg.setFfmpegPath(fixBinaryPath(ffmpegPath))
-  if (ffprobe && typeof ffprobe.path === 'string' && ffprobe.path.trim()) {
-    ffmpeg.setFfprobePath(fixBinaryPath(ffprobe.path))
-  }
-}
 
 process.on('uncaughtException', (error: any) => {
   log.error('全局未捕获异常 (uncaughtException):', error)
@@ -88,14 +84,25 @@ async function transcribeWithAutoSlicing(audioPath: string): Promise<string> {
   const MAX_BYTES = 20 * 1024 * 1024
   const CHUNK_SECONDS = 10 * 60
 
+  const ffprobePath = getConfiguredFfprobePath()
+  log.info('[transcribeWithAutoSlicing] 即将探测时长 | ffprobe:', ffprobePath || '(未配置)', '| 文件:', audioPath)
+
   const stat = await fs.promises.stat(audioPath)
   const durationSeconds = await getMediaDurationSeconds(audioPath).catch(e => {
-    log.error('[transcribeWithAutoSlicing] duration probe failed', { audioPath, error: e })
+    log.error('[transcribeWithAutoSlicing] duration probe failed', {
+      audioPath,
+      ffprobePath,
+      error: e,
+    })
     throw new Error(`无法获取原始文件时长，已中止处理: ${String(e)}`)
   })
-  log.info('原始文件总时长:', durationSeconds)
+  log.info('[transcribeWithAutoSlicing] 时长探测成功 | ffprobe:', ffprobePath || '(未配置)', '| 秒数:', durationSeconds)
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
-    log.error('[transcribeWithAutoSlicing] invalid duration detected', { audioPath, durationSeconds })
+    log.error('[transcribeWithAutoSlicing] invalid duration detected — aborting', {
+      audioPath,
+      ffprobePath,
+      durationSeconds,
+    })
     throw new Error(`音频时长探测异常（${String(durationSeconds)}），已中止切片与转录`)
   }
 
@@ -126,6 +133,10 @@ async function transcribeWithAutoSlicing(audioPath: string): Promise<string> {
   }
 }
 
+/**
+ * 全链路转写与落盘。`audioPath` 应为可直接探测时长、可切片的音频；
+ * 录制 WebM 应在调用前经 `extractAudioToMp3` 转为 MP3（修复时间戳/索引后再传此函数）。
+ */
 async function processAudioAndSave(params: ProcessAudioParams) {
   const {
     audioPath,
@@ -138,13 +149,42 @@ async function processAudioAndSave(params: ProcessAudioParams) {
     sender,
   } = params
 
+  log.info('[processAudioAndSave] 输入音频（应为已修复的 MP3 等）', {
+    audioPath,
+    fileExt,
+    baseDir,
+  })
+
   const actualScenarioLabel =
     category === '自定义分类' && customContext.trim()
       ? customContext.trim()
       : category
 
-  const rawTranscript = await transcribeWithAutoSlicing(audioPath)
-  const formattedTranscript = await formatTranscriptWithSpeakers(rawTranscript, languagePref)
+  const rawTranscript = (await transcribeWithAutoSlicing(audioPath)).trim()
+  if (!rawTranscript || rawTranscript.length < 8) {
+    log.error('[processAudioAndSave] empty raw transcript', { audioPath, rawLen: rawTranscript.length })
+    throw new Error('语音识别结果为空，请检查音频内容或网络后重试。')
+  }
+
+  const looksLikePromptReply = (text: string) => {
+    const t = (text || '').trim()
+    if (!t) return true
+    return (
+      t.includes('请提供需要整理的语音识别纯文本内容') ||
+      t.includes('请提供语音识别纯文本') ||
+      t.includes('请提供需要整理的文本')
+    )
+  }
+
+  const formattedCandidate = (await formatTranscriptWithSpeakers(rawTranscript, languagePref)).trim()
+  const formattedTranscript =
+    !formattedCandidate || looksLikePromptReply(formattedCandidate) ? rawTranscript : formattedCandidate
+  if (formattedTranscript === rawTranscript && formattedCandidate !== rawTranscript) {
+    log.info('[processAudioAndSave] fallback to raw transcript due to suspicious formatted output', {
+      rawLen: rawTranscript.length,
+      formattedLen: formattedCandidate.length,
+    })
+  }
 
   const rawTitlePromise = generateTitle(formattedTranscript, languagePref)
   const summary = await generateSummaryStream(
@@ -161,6 +201,13 @@ async function processAudioAndSave(params: ProcessAudioParams) {
     },
   )
   const rawTitle = await rawTitlePromise
+  if (!summary?.trim() || looksLikePromptReply(summary)) {
+    log.error('[processAudioAndSave] invalid summary output', {
+      summaryLen: summary?.length ?? 0,
+      preview: String(summary || '').slice(0, 120),
+    })
+    throw new Error('摘要生成异常：模型返回了无效内容，请重试。')
+  }
 
   const ext = fileExt || '.webm'
   const date = new Date()
@@ -219,6 +266,12 @@ async function processAudioAndSave(params: ProcessAudioParams) {
   await moveFileSafely(audioPath, renamedAudioPath)
   await fs.promises.writeFile(transcriptPath, formattedTranscript, 'utf-8')
   await fs.promises.writeFile(summaryPath, summary, 'utf-8')
+  log.info('[processAudioAndSave] files saved', {
+    transcriptPath,
+    summaryPath,
+    transcriptLen: formattedTranscript.length,
+    summaryLen: summary.length,
+  })
 
   try {
     sender?.send(SUMMARY_STREAM_END_CHANNEL, {
@@ -391,6 +444,7 @@ ipcMain.handle('save-audio-record', async (_event, buffer: unknown, targetDirect
 })
 
 // Process recorded audio with AI (STT + LLM summary).
+// WebM 录制常缺索引/时长元数据：先转 MP3 再探测时长与切片，避免 ffprobe 只读到零点几秒。
 ipcMain.handle(
   'process-audio',
   async (
@@ -406,11 +460,21 @@ ipcMain.handle(
     log.error('[ipc] process-audio blocked:', keyError)
     return { success: false, summaryPath: '', transcriptPath: '', error: keyError }
   }
+  if (isGlobalProcessing) {
+    log.warn('[ipc] process-audio rejected: global busy')
+    return { success: false, summaryPath: '', transcriptPath: '', error: '已有任务正在处理' }
+  }
+  isGlobalProcessing = true
+  let repairedMp3Path = ''
   try {
+    log.info('[ipc] process-audio: 先转码修复索引/时长', { originalPath: audioPath })
+    repairedMp3Path = await extractAudioToMp3(audioPath)
+    log.info('[ipc] process-audio: 转码完成，使用 MP3 继续处理', { repairedMp3Path })
+
     return await processAudioAndSave({
-      audioPath,
+      audioPath: repairedMp3Path,
       baseDir: path.dirname(audioPath),
-      fileExt: path.extname(audioPath) || '.webm',
+      fileExt: '.mp3',
       category,
       customContext,
       focusKeywords,
@@ -420,6 +484,13 @@ ipcMain.handle(
   } catch (error) {
     log.error('[ipc] process-audio failed', error)
     return { success: false, summaryPath: '', transcriptPath: '', error: String(error) }
+  } finally {
+    if (repairedMp3Path) {
+      await fs.promises.unlink(repairedMp3Path).catch(() => {
+        // 成功时 moveFileSafely 已删除源临时文件，此处忽略 ENOENT
+      })
+    }
+    isGlobalProcessing = false
   }
 })
 
@@ -439,6 +510,11 @@ ipcMain.handle(
       log.error('[ipc] process-local-file blocked:', keyError)
       return { success: false, summaryPath: '', transcriptPath: '', error: keyError }
     }
+    if (isGlobalProcessing) {
+      log.warn('[ipc] process-local-file rejected: global busy')
+      return { success: false, summaryPath: '', transcriptPath: '', error: '已有任务正在处理' }
+    }
+    isGlobalProcessing = true
     let extractedAudioPath = ''
     try {
       extractedAudioPath = await extractAudioToMp3(filePath)
@@ -466,6 +542,8 @@ ipcMain.handle(
         await fs.promises.unlink(extractedAudioPath).catch(() => {})
       }
       return { success: false, summaryPath: '', transcriptPath: '', error: String(error) }
+    } finally {
+      isGlobalProcessing = false
     }
   },
 )

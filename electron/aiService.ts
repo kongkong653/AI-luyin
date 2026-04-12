@@ -46,6 +46,72 @@ export async function transcribeAudio(filePath: string): Promise<string> {
   }
 }
 
+/** 长转录单次请求易被 max_tokens / 上下文截断，按块整理后再拼接。 */
+const FORMAT_CHUNK_CHAR_TARGET = 7500
+
+function splitTranscriptIntoChunks(raw: string): string[] {
+  const rawTrim = raw.trim()
+  if (!rawTrim) return []
+  if (rawTrim.length <= FORMAT_CHUNK_CHAR_TARGET) return [rawTrim]
+
+  const chunks: string[] = []
+  let start = 0
+  while (start < rawTrim.length) {
+    let end = Math.min(start + FORMAT_CHUNK_CHAR_TARGET, rawTrim.length)
+    if (end < rawTrim.length) {
+      const slice = rawTrim.slice(start, end)
+      const br = Math.max(slice.lastIndexOf('\n\n'), slice.lastIndexOf('\n'), slice.lastIndexOf('。'))
+      if (br > FORMAT_CHUNK_CHAR_TARGET * 0.35) {
+        end = start + br + 1
+      }
+    }
+    const piece = rawTrim.slice(start, end).trim()
+    if (piece) chunks.push(piece)
+    start = end
+  }
+  return chunks
+}
+
+function buildFormatSpeakersSystemPrompt(pref: LanguagePref): string {
+  let systemPrompt = ''
+  if (pref === '纯英文') {
+    systemPrompt =
+      'You are a professional spoken transcript整理 expert. Please label different speakers for the following raw speech-to-text (no speaker tags) based on context, tone, and Q/A relationships. Use speaker labels in the format: **[Speaker A]**: content. ' +
+      'Fix typos and errors. Output only the organized conversation, with no extra commentary.'
+  } else if (pref === '中英双语') {
+    systemPrompt =
+      'You are a professional spoken transcript整理 expert. Please label different speakers for the following raw speech-to-text (no speaker tags) based on context, tone, and Q/A relationships. Use speaker labels in the format: **[Speaker A]**: content. For each speaker utterance, output Chinese first and then English (both versions must be semantically consistent). ' +
+      'Fix typos and errors. Output only the bilingual organized conversation, with no extra commentary.'
+  } else {
+    systemPrompt =
+      '你是一个专业的语音文本整理专家。请将以下没有说话人标记的语音识别纯文本，根据上下文逻辑、语气和问答关系，推理并标注出不同的说话人（格式如：**[说话人 A]**：内容）。请直接输出整理好的对话文本，修正部分错别字，不要输出任何额外的废话。'
+  }
+  systemPrompt += `\n\n[Language Requirement]\n${LANGUAGE_INSTRUCTION_MAP[pref]}`
+  return systemPrompt
+}
+
+async function formatTranscriptChunk(
+  openai: OpenAI,
+  systemPrompt: string,
+  userChunk: string,
+  chunkIndex: number,
+  chunkTotal: number,
+): Promise<string> {
+  const chunkHint =
+    chunkTotal > 1
+      ? `\n\n（说明：全文较长，这是第 ${chunkIndex + 1}/${chunkTotal} 段连续转录文本，请只整理本段内容，不要省略。）`
+      : ''
+  const response = await openai.chat.completions.create({
+    model: 'Qwen/Qwen2.5-7B-Instruct',
+    max_tokens: 16384,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userChunk + chunkHint },
+    ],
+  })
+  return response.choices[0]?.message?.content?.trim() || userChunk
+}
+
 export async function formatTranscriptWithSpeakers(
   rawTranscript: string,
   languagePref: string = '纯中文',
@@ -53,35 +119,23 @@ export async function formatTranscriptWithSpeakers(
   try {
     const openai = getOpenAIClient()
     const pref = normalizeLanguagePref(languagePref)
+    const systemPrompt = buildFormatSpeakersSystemPrompt(pref)
+    const chunks = splitTranscriptIntoChunks(rawTranscript)
 
-    let systemPrompt = ''
-    if (pref === '纯英文') {
-      systemPrompt =
-        'You are a professional spoken transcript整理 expert. Please label different speakers for the following raw speech-to-text (no speaker tags) based on context, tone, and Q/A relationships. Use speaker labels in the format: **[Speaker A]**: content. ' +
-        'Fix typos and errors. Output only the organized conversation, with no extra commentary.'
-    } else if (pref === '中英双语') {
-      systemPrompt =
-        'You are a professional spoken transcript整理 expert. Please label different speakers for the following raw speech-to-text (no speaker tags) based on context, tone, and Q/A relationships. Use speaker labels in the format: **[Speaker A]**: content. For each speaker utterance, output Chinese first and then English (both versions must be semantically consistent). ' +
-        'Fix typos and errors. Output only the bilingual organized conversation, with no extra commentary.'
-    } else {
-      systemPrompt =
-        '你是一个专业的语音文本整理专家。请将以下没有说话人标记的语音识别纯文本，根据上下文逻辑、语气和问答关系，推理并标注出不同的说话人（格式如：**[说话人 A]**：内容）。请直接输出整理好的对话文本，修正部分错别字，不要输出任何额外的废话。'
+    if (chunks.length === 0) return rawTranscript
+    if (chunks.length > 1) {
+      log.info('[formatTranscriptWithSpeakers] 长文本分块整理', {
+        chunkCount: chunks.length,
+        totalChars: rawTranscript.length,
+      })
     }
 
-    // Force language at the end of prompt (optional but helps consistency).
-    systemPrompt += `\n\n[Language Requirement]\n${LANGUAGE_INSTRUCTION_MAP[pref]}`
-
-    const response = await openai.chat.completions.create({
-      model: 'Qwen/Qwen2.5-7B-Instruct',
-      messages: [
-        {
-          role: 'system',
-          content: systemPrompt,
-        },
-        { role: 'user', content: rawTranscript },
-      ],
-    })
-    return response.choices[0]?.message?.content || rawTranscript
+    const parts: string[] = []
+    for (let i = 0; i < chunks.length; i++) {
+      const out = await formatTranscriptChunk(openai, systemPrompt, chunks[i], i, chunks.length)
+      parts.push(out)
+    }
+    return parts.join('\n\n')
   } catch (error) {
     log.error('[AI Service] Format Speakers Error:', error)
     return rawTranscript

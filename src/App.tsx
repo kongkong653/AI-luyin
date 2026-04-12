@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import TopBar from './components/TopBar'
 import RecordButton from './components/RecordButton'
+import Spinner from './components/Spinner'
 import MockStateSwitch from './components/MockStateSwitch'
 import ReaderView from './components/ReaderView'
 import Sidebar from './components/Sidebar'
@@ -114,6 +115,8 @@ export default function App() {
     }
   })
   const [isDragging, setIsDragging] = useState(false)
+  /** 上一次 AI/录音处理失败说明；新任务开始时必须清空，避免成功仍显示旧错 */
+  const [lastProcessError, setLastProcessError] = useState<string | null>(null)
   const [apiKey, setApiKey] = useState('')
   const [showApiKey, setShowApiKey] = useState(false)
   const [isSavingApiKey, setIsSavingApiKey] = useState(false)
@@ -126,12 +129,23 @@ export default function App() {
     }
   })
   const fileInputRef = useRef<HTMLInputElement>(null)
+  /** 同步防重：同一事件循环内多次触发时 status 尚未变为 PROCESSING */
+  const localFileProcessLockRef = useRef(false)
 
   const handleGeneratedFiles = useCallback((files: GeneratedFiles) => {
     setLastGeneratedFiles(files)
     setExternalReaderPath(null)
     // If we already handled end via streaming IPC, avoid duplicate refresh.
     if (!didHandleStreamEndRef.current) setHistoryRefreshKey(k => k + 1)
+  }, [])
+
+  const onRecorderProcessFinished = useCallback((p: { ok: boolean; error?: string }) => {
+    if (p.ok) {
+      setLastProcessError(null)
+      setCurrentPage(ViewPage.SUMMARY)
+    } else {
+      setLastProcessError(p.error ?? '处理失败')
+    }
   }, [])
 
   useRecorder(
@@ -143,6 +157,7 @@ export default function App() {
     focusKeywords,
     languagePref,
     handleGeneratedFiles,
+    onRecorderProcessFinished,
   )
 
   useEffect(() => {
@@ -151,6 +166,7 @@ export default function App() {
       activeStreamRef.current = true
       didHandleStreamEndRef.current = false
       setStreamText('')
+      setLastProcessError(null)
     } else {
       activeStreamRef.current = false
     }
@@ -173,13 +189,14 @@ export default function App() {
       activeStreamRef.current = false
 
       setStreamText('')
+      setLastProcessError(null)
       setLastGeneratedFiles({
         summaryPath: paths.summaryPath,
         transcriptPath: paths.transcriptPath,
       })
       setExternalReaderPath(null)
       setHistoryRefreshKey(k => k + 1)
-      setCurrentPage(ViewPage.HOME)
+      setCurrentPage(ViewPage.SUMMARY)
       setStatus(AppStatus.SUCCESS)
     })
 
@@ -273,8 +290,13 @@ export default function App() {
     }
     else if (status === AppStatus.RECORDING) setStatus(AppStatus.PAUSED)
     else if (status === AppStatus.PAUSED) setStatus(AppStatus.RECORDING)
-    else if (status === AppStatus.SUCCESS) setStatus(AppStatus.IDLE)
-    else if (status === AppStatus.ERROR) setStatus(AppStatus.IDLE)
+    else if (status === AppStatus.SUCCESS) {
+      setLastProcessError(null)
+      setStatus(AppStatus.IDLE)
+    } else if (status === AppStatus.ERROR) {
+      setLastProcessError(null)
+      setStatus(AppStatus.IDLE)
+    }
   }
 
   const onPickOutputDir = async () => {
@@ -335,6 +357,11 @@ export default function App() {
 
   const handleLocalFileProcess = useCallback(
     async (filePath: string, fileName?: string) => {
+      if (status === AppStatus.PROCESSING || localFileProcessLockRef.current) {
+        // eslint-disable-next-line no-console
+        console.warn('任务正在处理中，拦截重复点击')
+        return
+      }
       const api = window.electronAPI
       if (!api) return
       if (!filePath) {
@@ -356,7 +383,10 @@ export default function App() {
         setScenarioError('请选择“自定义分类”时，请填写分类名称。')
         return
       }
+
+      localFileProcessLockRef.current = true
       setScenarioError('')
+      setLastProcessError(null)
       setCurrentPage(ViewPage.HOME)
       setExternalReaderPath(null)
       setProcessingFileName(resolvedName)
@@ -378,20 +408,28 @@ export default function App() {
               result.transcriptPath ||
               result.summaryPath.replace(/_纪要\.md$/i, '_对话全文.md'),
           })
+          setLastProcessError(null)
+          setCurrentPage(ViewPage.SUMMARY)
           setStatus(AppStatus.SUCCESS)
           setProcessingFileName('')
           return
         }
+        const errMsg = result.error || '未知错误'
+        setLastProcessError(errMsg)
         setStatus(AppStatus.ERROR)
         setProcessingFileName('')
-        window.alert(`文件处理失败: ${result.error || '未知错误'}`)
+        window.alert(`文件处理失败: ${errMsg}`)
       } catch (error) {
+        setLastProcessError(String(error))
         setStatus(AppStatus.ERROR)
         setProcessingFileName('')
         window.alert(`文件处理失败: ${String(error)}`)
+      } finally {
+        localFileProcessLockRef.current = false
       }
     },
     [
+      status,
       scenarioValue,
       customScenario,
       focusKeywords,
@@ -505,6 +543,7 @@ export default function App() {
       }
 
       if (action === 'stopProcess') {
+        if (status === AppStatus.PROCESSING) return
         if (status === AppStatus.RECORDING || status === AppStatus.PAUSED) {
           setStatus(AppStatus.PROCESSING)
         }
@@ -531,7 +570,15 @@ export default function App() {
     }
   }, [logExportDir])
 
+  const processingOverlayMessage =
+    streamText.trim().length > 0
+      ? 'AI 正在流式生成摘要，请稍候…'
+      : processingFileName.trim()
+        ? `正在处理「${processingFileName}」，请稍候…`
+        : 'AI 正在拼命识别中，请稍后…'
+
   return (
+    <>
       <Group
         groupRef={groupRef}
         orientation="horizontal"
@@ -632,12 +679,24 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="flex w-full max-w-2xl flex-col items-center gap-4 rounded-2xl border border-blue-100/70 bg-white/80 px-6 py-8 shadow-sm">
-                    <RecordButton status={status} recordMs={recordMs} onClick={onBigButtonClick} />
+                    <RecordButton
+                      status={status}
+                      recordMs={recordMs}
+                      onClick={onBigButtonClick}
+                      errorHint={lastProcessError}
+                    />
+                    {status === AppStatus.PROCESSING ? (
+                      <p className="max-w-lg text-center text-sm font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 leading-relaxed">
+                        AI 正在识别语音并生成摘要，请稍候… 长录音可能需要 1 分钟以上，请勿关闭窗口或重复点击。
+                      </p>
+                    ) : null}
                     {status === AppStatus.PROCESSING && streamText ? (
                       <div className="w-full rounded-xl bg-gray-900/95 p-5 shadow-lg overflow-hidden relative">
                         <div className="flex items-center gap-2 mb-3">
                           <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
-                          <span className="text-xs font-mono text-gray-300">AI 正在深度总结中...</span>
+                          <span className="text-xs font-mono text-gray-300">
+                            AI 正在流式输出摘要，请稍候…
+                          </span>
                         </div>
                         <div className="text-sm text-gray-100 leading-relaxed font-mono whitespace-pre-wrap max-h-[220px] overflow-y-auto">
                           {streamText}
@@ -690,8 +749,11 @@ export default function App() {
                     选择本地文件
                   </button>
                   {status === AppStatus.PROCESSING && processingFileName ? (
-                    <div className="mt-2 rounded-lg border border-blue-100 bg-blue-50 px-3 py-1.5 text-xs text-blue-700">
-                      正在处理：{processingFileName}
+                    <div className="mt-2 w-full max-w-md space-y-1.5 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-800">
+                      <div className="font-medium">正在处理：{processingFileName}</div>
+                      <div className="text-amber-900/90 leading-snug">
+                        AI 正在识别并生成摘要，请稍候；长文件可能需要 1 分钟以上，请勿重复点击。
+                      </div>
                     </div>
                   ) : null}
                 </motion.div>
@@ -1002,6 +1064,28 @@ export default function App() {
           </div>
         </Panel>
       </Group>
+
+      {status === AppStatus.PROCESSING ? (
+        <div
+          className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/20 pointer-events-auto"
+          aria-busy="true"
+          aria-live="polite"
+          role="alertdialog"
+          aria-label="处理中"
+        >
+          {/* 全屏层 pointer-events-auto 拦截点击；内层卡片用 none 让事件落到全屏层，避免误点穿透 */}
+          <div className="pointer-events-none flex flex-col items-center gap-5 rounded-2xl border border-white/70 bg-white/95 px-12 py-10 shadow-2xl">
+            <Spinner />
+            <p className="max-w-md text-center text-sm font-medium leading-relaxed text-gray-800">
+              {processingOverlayMessage}
+            </p>
+            <p className="max-w-sm text-center text-xs text-gray-500">
+              长录音可能需要数分钟，请勿关闭窗口或重复操作。
+            </p>
+          </div>
+        </div>
+      ) : null}
+    </>
   )
 }
 

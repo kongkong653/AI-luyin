@@ -17,10 +17,13 @@ export default function RecordButton({
   status,
   recordMs,
   onClick,
+  errorHint,
 }: {
   status: AppStatus
   recordMs: number
   onClick: () => void
+  /** 最近一次处理失败原因，覆盖默认「录音失败」提示 */
+  errorHint?: string | null
 }) {
   const isIdle = status === AppStatus.IDLE
   const isRecording = status === AppStatus.RECORDING
@@ -103,17 +106,21 @@ export default function RecordButton({
           {center}
         </motion.div>
       </motion.button>
-      <div className="mt-4 text-center pointer-events-none">
-        <div className="flex h-6 items-center justify-center gap-2 whitespace-nowrap font-mono text-sm text-gray-500">
+        <div className="mt-4 text-center pointer-events-none max-w-md mx-auto">
+        <div
+          className={`flex min-h-6 items-center justify-center gap-2 font-mono text-sm text-gray-500 ${
+            isError && errorHint?.trim() ? 'whitespace-normal break-words px-1 leading-snug' : 'h-6 whitespace-nowrap'
+          }`}
+        >
           {isIdle ? (
             <Mic size={16} className="text-blue-500 opacity-80" />
           ) : null}
           {isIdle && '点击开始录音'}
           {isRecording && timerText}
           {isPaused && timerText}
-          {isProcessing && '正在生成纪要...'}
+          {isProcessing && '正在识别与生成纪要…'}
           {isSuccess && '已生成纪要'}
-          {isError && '录音失败，请重试'}
+          {isError && (errorHint?.trim() ? errorHint.trim().slice(0, 200) : '录音失败，请重试')}
         </div>
       </div>
     </div>
